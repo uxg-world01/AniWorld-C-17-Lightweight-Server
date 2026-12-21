@@ -1,0 +1,15 @@
+# Secrets & environment
+.env
+.env.local
+.env.*.local
+
+# Build outputs
+backend/aniworld_server
+backend/*.o
+frontend/node_modules
+frontend/dist
+
+# Logs & temp
+*.log
+*.tmp
+.DS_Store
