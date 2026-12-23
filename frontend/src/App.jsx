@@ -3,6 +3,7 @@ import { fetchMeta, fetchDaily, fetchAnime, deleteAnime } from './api.js';
 import AnimeCard from './components/AnimeCard.jsx';
 import AnimeModal from './components/AnimeModal.jsx';
 import AdminModal from './components/AdminModal.jsx';
+import SystemAI from './components/SystemAI.jsx';
 import { IconSearch, IconPlus, IconBolt, IconGlobe } from './components/Icons.jsx';
 
 const WEEKDAYS = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
@@ -398,6 +399,7 @@ export default function App() {
 
       <AnimeModal anime={selected} onClose={() => setSelected(null)} onDelete={handleDelete} />
       <AdminModal open={adminOpen} onClose={() => setAdminOpen(false)} onCreated={handleCreated} />
+      <SystemAI aiEnabled={Boolean(meta?.aiEnabled)} aiModel={meta?.aiModel} />
     </div>
   );
 }

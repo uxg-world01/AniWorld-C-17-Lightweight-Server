@@ -48,3 +48,14 @@ export async function deleteAnime(id, apiKey) {
   if (!res.ok) throw new Error(data.error || 'Failed to delete anime');
   return data;
 }
+
+export async function askSystemAI(prompt) {
+  const res = await fetch('/api/ai/ask', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ prompt }),
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || 'System AI request failed');
+  return data;
+}

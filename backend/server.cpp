@@ -361,7 +361,9 @@ struct Config {
     std::string static_dir = "frontend/dist";
     std::string data_file = "backend/data/anime.json";
     std::string admin_api_key = "";
-    std::string anime_api_base_url = "https://api.jikan.moe/v4";
+    std::string anime_api_base_url = "https://graphql.anilist.co";
+    std::string gemini_api_key = "";
+    std::string gemini_model = "gemini-helium";
     std::string cors_origin = "*";
     std::string log_level = "info";
 };
@@ -403,6 +405,8 @@ static Config load_env_config(const std::string& path = ".env") {
     cfg.data_file = get("DATA_FILE", cfg.data_file);
     cfg.admin_api_key = get("ADMIN_API_KEY", "");
     cfg.anime_api_base_url = get("ANIME_API_BASE_URL", cfg.anime_api_base_url);
+    cfg.gemini_api_key = get("GEMINI_API_KEY", "");
+    cfg.gemini_model = get("GEMINI_MODEL", "gemini-helium");
     cfg.cors_origin = get("CORS_ORIGIN", "*");
     cfg.log_level = get("LOG_LEVEL", "info");
     return cfg;
@@ -712,7 +716,39 @@ public:
         return true;
     }
 
-    std::string build_meta_json(const std::string& site_name) const {
+    std::string build_catalog_context(size_t max_items = 64) const {
+        std::shared_lock<std::shared_mutex> lock(mu_);
+        std::ostringstream oss;
+        size_t count = std::min(max_items, items_.size());
+        oss << "AniWorld live catalog (" << items_.size() << " titles, today is " << current_weekday() << "):\n";
+        for (size_t i = 0; i < count; ++i) {
+            const auto& a = items_[i];
+            oss << "- " << a.title << " [" << a.status << ", " << a.type
+                << ", " << a.rank << "-Rank, score " << std::fixed << std::setprecision(1) << a.rating
+                << ", eps " << a.releasedEpisodes << "/" << a.episodes;
+            if (a.updatedToday) oss << ", AIRING TODAY";
+            oss << ", day=" << a.releaseDay << " " << a.releaseTime;
+            oss << ", sub=" << (a.hasSub ? "yes" : "no") << ", dub=" << (a.hasDub ? "yes" : "no");
+            if (!a.dubLanguages.empty()) {
+                oss << ", dubLangs=";
+                for (size_t j = 0; j < a.dubLanguages.size(); ++j) {
+                    if (j > 0) oss << "/";
+                    oss << a.dubLanguages[j];
+                }
+            }
+            if (!a.genres.empty()) {
+                oss << ", genres=";
+                for (size_t j = 0; j < std::min<size_t>(3, a.genres.size()); ++j) {
+                    if (j > 0) oss << "/";
+                    oss << a.genres[j];
+                }
+            }
+            oss << "]\n";
+        }
+        return oss.str();
+    }
+
+    std::string build_meta_json(const std::string& site_name, bool ai_enabled = false, const std::string& ai_model = "gemini-helium") const {
         std::shared_lock<std::shared_mutex> lock(mu_);
         int total = static_cast<int>(items_.size());
         int ongoing = 0, completed = 0, upcoming = 0;
@@ -742,6 +778,8 @@ public:
         oss << "{";
         oss << "\"siteName\":\"" << json_escape(site_name) << "\",";
         oss << "\"engine\":\"AniWorld C++17 Lightweight Server\",";
+        oss << "\"aiEnabled\":" << (ai_enabled ? "true" : "false") << ",";
+        oss << "\"aiModel\":\"" << json_escape(ai_model) << "\",";
         oss << "\"today\":\"" << current_weekday() << "\",";
         oss << "\"lastUpdated\":\"" << last_updated_ << "\",";
         oss << "\"counts\":{";
@@ -1189,6 +1227,106 @@ static bool sync_from_anilist(const Config& cfg, AnimeStore& store, int& synced_
 }
 
 
+static bool ask_gemini_interactions(const Config& cfg, const AnimeStore& store,
+                                    const std::string& user_prompt,
+                                    std::string& reply_out, std::string& err) {
+    if (cfg.gemini_api_key.empty()) {
+        err = "GEMINI_API_KEY is not set in .env yet. Add your key from Google AI Studio and restart the server.";
+        return false;
+    }
+
+    std::string sys_prompt =
+        "You are AniWorld's [SYSTEM AI] anime guide with a sleek, helpful Solo Leveling System tone. "
+        "Answer using ONLY the live AniWorld catalog provided below when recommending titles, "
+        "checking SUB/DUB availability, languages, movies, ongoing/completed/upcoming status, or daily airing times. "
+        "Keep answers concise, crisp, and formatted in clean plain text or short bullets.\n\n" +
+        store.build_catalog_context(64);
+
+    std::ostringstream body;
+    body << "{"
+         << "\"model\":\"" << json_escape(cfg.gemini_model) << "\","
+         << "\"system_instruction\":\"" << json_escape(sys_prompt) << "\","
+         << "\"input\":\"" << json_escape(user_prompt) << "\","
+         << "\"store\":false"
+         << "}";
+    std::string payload = body.str();
+    std::string resp;
+    long http_code = 0;
+
+    CURL* curl = curl_easy_init();
+    if (!curl) { err = "curl init failed"; return false; }
+
+    struct curl_slist* headers = nullptr;
+    std::string key_header = "x-goog-api-key: " + cfg.gemini_api_key;
+    headers = curl_slist_append(headers, "Content-Type: application/json");
+    headers = curl_slist_append(headers, key_header.c_str());
+
+    curl_easy_setopt(curl, CURLOPT_URL, "https://generativelanguage.googleapis.com/v1/interactions");
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+    curl_easy_setopt(curl, CURLOPT_POSTFIELDS, payload.c_str());
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_write_cb);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &resp);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 30L);
+
+    CURLcode rc = curl_easy_perform(curl);
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
+    curl_slist_free_all(headers);
+    curl_easy_cleanup(curl);
+
+    if (rc != CURLE_OK) {
+        err = std::string("Gemini request failed: ") + curl_easy_strerror(rc);
+        return false;
+    }
+
+    JsonValue root;
+    JsonParser parser(resp);
+    if (!parser.parse(root)) {
+        err = "Failed to parse Gemini API response";
+        return false;
+    }
+
+    if (http_code >= 400) {
+        const auto* eobj = root.get("error");
+        std::string msg = eobj ? eobj->get_str("message") : "";
+        err = msg.empty() ? ("Gemini API error HTTP " + std::to_string(http_code)) : msg;
+        return false;
+    }
+
+    const auto* steps = root.get("steps");
+    if (!steps || steps->type != JsonValue::Array) {
+        err = "Gemini response missing steps";
+        return false;
+    }
+
+    // Collect the last consecutive run of model_output steps' text parts
+    std::vector<std::string> parts;
+    for (auto it = steps->arr_val.rbegin(); it != steps->arr_val.rend(); ++it) {
+        std::string stype = it->get_str("type");
+        if (stype != "model_output") {
+            if (!parts.empty()) break;
+            continue;
+        }
+        const auto* content = it->get("content");
+        if (content && content->type == JsonValue::Array) {
+            std::string step_text;
+            for (const auto& c : content->arr_val) {
+                if (c.get_str("type") == "text") {
+                    step_text += c.get_str("text");
+                }
+            }
+            if (!step_text.empty()) parts.push_back(step_text);
+        }
+    }
+    std::reverse(parts.begin(), parts.end());
+    reply_out.clear();
+    for (const auto& p : parts) reply_out += p;
+    if (reply_out.empty()) {
+        err = "Gemini returned an empty response";
+        return false;
+    }
+    return true;
+}
+
 static void handle_client(int client_fd, const Config& cfg, AnimeStore& store) {
     struct timeval tv{};
     tv.tv_sec = 5;
@@ -1221,7 +1359,44 @@ static void handle_client(int client_fd, const Config& cfg, AnimeStore& store) {
     }
 
     if (req.path == "/api/meta" && req.method == "GET") {
-        send_json(client_fd, 200, "OK", store.build_meta_json(cfg.site_name), cfg);
+        send_json(client_fd, 200, "OK",
+                  store.build_meta_json(cfg.site_name, !cfg.gemini_api_key.empty(), cfg.gemini_model), cfg);
+        close(client_fd);
+        return;
+    }
+
+    if (req.path == "/api/ai/ask" && req.method == "POST") {
+        if (cfg.gemini_api_key.empty()) {
+            send_json(client_fd, 503, "Service Unavailable",
+                      "{\"error\":\"GEMINI_API_KEY is not configured in .env yet. Add your key from Google AI Studio and restart the server.\",\"configured\":false}",
+                      cfg);
+            close(client_fd);
+            return;
+        }
+        JsonValue body_json;
+        JsonParser parser(req.body);
+        if (!parser.parse(body_json) || body_json.type != JsonValue::Object) {
+            send_json(client_fd, 400, "Bad Request", "{\"error\":\"Invalid JSON payload\"}", cfg);
+            close(client_fd);
+            return;
+        }
+        std::string prompt = trim(body_json.get_str("prompt"));
+        if (prompt.empty()) {
+            send_json(client_fd, 400, "Bad Request", "{\"error\":\"Field 'prompt' is required\"}", cfg);
+            close(client_fd);
+            return;
+        }
+        if (prompt.size() > 1000) {
+            prompt = prompt.substr(0, 1000);
+        }
+        std::string reply, err;
+        if (!ask_gemini_interactions(cfg, store, prompt, reply, err)) {
+            send_json(client_fd, 502, "Bad Gateway", "{\"error\":\"" + json_escape(err) + "\"}", cfg);
+        } else {
+            send_json(client_fd, 200, "OK",
+                      "{\"model\":\"" + json_escape(cfg.gemini_model) + "\",\"reply\":\"" + json_escape(reply) + "\"}",
+                      cfg);
+        }
         close(client_fd);
         return;
     }
